@@ -1,10 +1,40 @@
 """Ingesta de demanda horaria desde la API v2 de la EIA."""
+import time
+
 import pandas as pd
 import requests
 
 from forecasting.config import DEMAND_TYPE, EIA_BASE_URL
 
 PARSED_COLUMNS = ["period", "respondent", "value"]
+
+# La API de la EIA tiene hipos transitorios (503, timeouts) que tumbaban el cron
+# ~1 de cada 40 días. Reintentamos con espera exponencial: 5s, 10s, 20s.
+MAX_ATTEMPTS = 4
+BACKOFF_SECONDS = 5.0
+
+
+def _get_with_retry(params: dict) -> requests.Response:
+    """GET a la EIA reintentando solo fallas transitorias.
+
+    Transitorio = red/timeout, 5xx o 429 (rate limit): esperar puede arreglarlo.
+    Un 4xx (p.ej. 403 por API key mala) no mejora esperando, así que se propaga
+    de inmediato para que el error real sea visible. Agotados los intentos se
+    relanza el último error: el run debe fallar en rojo, no seguir con datos viejos.
+    """
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            resp = requests.get(EIA_BASE_URL, params=params, timeout=60)
+            resp.raise_for_status()
+            return resp
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == MAX_ATTEMPTS - 1:
+                raise
+        except requests.HTTPError as err:
+            status = err.response.status_code
+            if (status < 500 and status != 429) or attempt == MAX_ATTEMPTS - 1:
+                raise
+        time.sleep(BACKOFF_SECONDS * 2**attempt)
 
 
 def parse_eia_response(payload: dict) -> pd.DataFrame:
@@ -63,9 +93,7 @@ def fetch_demand(
             "offset": offset,
             "length": page_length,
         }
-        resp = requests.get(EIA_BASE_URL, params=params, timeout=60)
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = _get_with_retry(params).json()
         frames.append(parse_eia_response(payload))
 
         total = int(payload.get("response", {}).get("total", 0))
